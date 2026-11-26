@@ -1292,7 +1292,7 @@ describe('File Routes - HTTP API', () => {
 
                 const stored = await send(large, 'large.csv');
                 expect(stored.status).toBe(201);
-                expect(stored.data.meta.failedUploads).toBe(0);
+                expect(stored.data.meta.failedUploads, JSON.stringify(stored.data.errors || stored.data).slice(0, 600)).toBe(0);
                 expect(await detailsOf('large.csv')).toMatchObject({ type: 'binary', size: large.length });
                 const back = await client.get(`/api/v1/files/${encodePath(`${dir}/large.csv`)}/download`, { responseType: 'arraybuffer', timeout: 120000, maxContentLength: Infinity });
                 expect(back.status).toBe(200);
