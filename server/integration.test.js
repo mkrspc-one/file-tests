@@ -15,6 +15,8 @@ import { describe, test, expect, beforeAll, afterAll, beforeEach } from 'vitest'
 import http from 'node:http';
 import crypto from 'node:crypto';
 import TestStartup from '../utils/test.startup.js';
+import File from '../../file-server/models/file.model.js';
+import {setListLimit} from '../../file-server/controllers/integration.controller.js';
 
 // Allow HTTP + private addresses BEFORE the server boots so the in-test mock
 // receiver (127.0.0.1) is reachable. Production defaults keep both disabled.
@@ -739,6 +741,212 @@ describe('External Integrations - HTTP API', () => {
             expect(response.status).toBe(403);
 
             await client.delete(`/api/v1/integrations/${inbound.id}`);
+        });
+    });
+
+    // =========================================================================
+    // Inbound-only integrations (no baseUrl) and folder listing
+    // =========================================================================
+    describe('Inbound-only integrations and folder listing', () => {
+        let inboundOnly;
+        let inboundSecret;
+        let inboundKey;
+        let listRoot;
+        let otherRoot;
+        const filePaths = [];
+
+        const externalList = (path, {key = inboundKey} = {}) =>
+            fetch(
+                `http://localhost:${testStartup.port}/api/v1/integrations/external/list?path=${encodeURIComponent(path)}`,
+                {headers: key ? {'X-FSOne-Key': key} : {}}
+            );
+
+        const signatureOk = (response, bodyText) => verifySignature(inboundSecret, {
+            headers: {
+                'x-fsone-timestamp': response.headers.get('x-fsone-timestamp'),
+                'x-fsone-signature': response.headers.get('x-fsone-signature')
+            },
+            raw: bodyText
+        });
+
+        beforeAll(async () => {
+            await testStartup.loginAsUser('creator');
+            listRoot = `${testRoot}/listing`;
+            otherRoot = `${testRoot}/not-granted`;
+
+            for (const dir of [listRoot, `${listRoot}/sub`, otherRoot]) {
+                const r = await client.post('/api/v1/files/directory', {dirPath: dir});
+                expect(r.status).toBe(201);
+            }
+            for (const path of [`${listRoot}/b.txt`, `${listRoot}/a.txt`, `${listRoot}/sub/c.txt`, `${otherRoot}/x.txt`]) {
+                const r = await client.post('/api/v1/files', {filePath: path, content: `content of ${path}`});
+                expect(r.status).toBe(201);
+                filePaths.push(path);
+            }
+
+            // A file inside the granted folder that the owner cannot read
+            await File.create({
+                filePath: `${listRoot}/secret.txt`,
+                fileName: 'secret.txt',
+                type: 'text',
+                mimeType: 'text/plain',
+                size: 3,
+                owner: testStartup.admin.id
+            });
+        }, 60000);
+
+        afterAll(async () => {
+            setListLimit(null);
+            await File.deleteOne({filePath: `${listRoot}/secret.txt`});
+        });
+
+        test('an inbound-only integration is created without baseUrl', async () => {
+            const response = await client.post('/api/v1/integrations', {name: 'Inbound Only', scope: 'user'});
+            expect(response.status).toBe(201);
+            inboundOnly = response.data.integration;
+            inboundSecret = response.data.signingSecret;
+            expect(inboundOnly.baseUrl).toBeUndefined();
+            expect(inboundSecret).toBeTruthy();
+        });
+
+        test('it can be given an inbound key and grants without verification', async () => {
+            const keyResponse = await client.post(`/api/v1/integrations/${inboundOnly.id}/inbound-key`);
+            expect(keyResponse.status).toBe(200);
+            inboundKey = keyResponse.data.inboundKey;
+
+            const grantResponse = await client.put(`/api/v1/integrations/${inboundOnly.id}/grants`, {
+                grants: [{path: listRoot}]
+            });
+            expect(grantResponse.status).toBe(200);
+        });
+
+        test('it lists a granted folder recursively with the right fields and a valid signature', async () => {
+            const response = await externalList(listRoot);
+            expect(response.status).toBe(200);
+            const bodyText = await response.text();
+            expect(signatureOk(response, bodyText)).toBe(true);
+
+            const body = JSON.parse(bodyText);
+            expect(body.success).toBe(true);
+            expect(body.truncated).toBe(false);
+            expect(body.files.map(f => f.filePath)).toEqual([
+                `${listRoot}/a.txt`,
+                `${listRoot}/b.txt`,
+                `${listRoot}/sub/c.txt`
+            ]);
+            const first = body.files[0];
+            expect(Object.keys(first).sort()).toEqual(
+                ['fileName', 'filePath', 'fileType', 'mimeType', 'size', 'updatedAt']
+            );
+            expect(first.fileName).toBe('a.txt');
+            expect(first.fileType).toBe('text');
+            expect(first.mimeType).toBe('text/plain');
+            expect(first.size).toBeGreaterThan(0);
+            expect(first.updatedAt).toBeTruthy();
+        });
+
+        test('directories and files the owner cannot read are not listed', async () => {
+            const response = await externalList(listRoot);
+            expect(response.status).toBe(200);
+            const body = JSON.parse(await response.text());
+            const paths = body.files.map(f => f.filePath);
+            expect(paths).not.toContain(`${listRoot}/secret.txt`);
+            expect(paths).not.toContain(`${listRoot}/sub`);
+            expect(paths).not.toContain(`${otherRoot}/x.txt`);
+        });
+
+        test('a folder outside the grant is refused and counted as denied', async () => {
+            const response = await externalList(otherRoot);
+            expect(response.status).toBe(403);
+            const parent = await externalList(testRoot);
+            expect(parent.status).toBe(403);
+
+            const getResponse = await client.get(`/api/v1/integrations/${inboundOnly.id}`);
+            expect(getResponse.data.integration.inboundStats.deniedRequests).toBeGreaterThanOrEqual(2);
+            expect(getResponse.data.integration.inboundStats.totalRequests).toBeGreaterThanOrEqual(3);
+        });
+
+        test('a missing, malformed or wrong key is refused', async () => {
+            expect((await externalList(listRoot, {key: null})).status).toBe(401);
+            expect((await externalList(listRoot, {key: 'nope'})).status).toBe(401);
+            expect((await externalList(listRoot, {key: `fso_${'0'.repeat(48)}`})).status).toBe(401);
+        });
+
+        test('the path query is required and validated', async () => {
+            const missing = await fetch(
+                `http://localhost:${testStartup.port}/api/v1/integrations/external/list`,
+                {headers: {'X-FSOne-Key': inboundKey}}
+            );
+            expect(missing.status).toBe(400);
+        });
+
+        test('truncated is set when there are more files than the limit', async () => {
+            try {
+                setListLimit(2);
+                const response = await externalList(listRoot);
+                expect(response.status).toBe(200);
+                const body = JSON.parse(await response.text());
+                expect(body.truncated).toBe(true);
+                expect(body.files.map(f => f.filePath)).toEqual([`${listRoot}/a.txt`, `${listRoot}/b.txt`]);
+
+                setListLimit(3);
+                const exact = JSON.parse(await (await externalList(listRoot)).text());
+                expect(exact.truncated).toBe(false);
+                expect(exact.files).toHaveLength(3);
+            } finally {
+                setListLimit(null);
+            }
+        });
+
+        test('an inbound-only integration cannot be verified or sent to', async () => {
+            const verifyResponse = await client.post(`/api/v1/integrations/${inboundOnly.id}/verify`);
+            expect(verifyResponse.status).toBe(400);
+            expect(verifyResponse.data.message).toMatch(/inbound-only/);
+
+            const sendResponse = await client.post(`/api/v1/integrations/${inboundOnly.id}/send`, {
+                filePath: sampleFilePath
+            });
+            expect(sendResponse.status).toBe(400);
+            expect(sendResponse.data.message).toMatch(/inbound-only/);
+            expect(receiver.requests).toHaveLength(0);
+        });
+
+        test('an inbound-only integration still passes the URL checks once a baseUrl is added', async () => {
+            const bad = await client.patch(`/api/v1/integrations/${inboundOnly.id}`, {baseUrl: 'ftp://example.com/x'});
+            expect(bad.status).toBe(400);
+
+            const ok = await client.patch(`/api/v1/integrations/${inboundOnly.id}`, {baseUrl: RECEIVER_URL});
+            expect(ok.status).toBe(200);
+            expect(ok.data.integration.status).toBe('pending');
+
+            // With an endpoint it must now be verified before the key works
+            expect((await externalList(listRoot)).status).toBe(403);
+        });
+
+        test('disabling an inbound-only integration shuts off listing', async () => {
+            const created = await client.post('/api/v1/integrations', {name: 'Inbound Disabled', scope: 'user'});
+            const id = created.data.integration.id;
+            const key = (await client.post(`/api/v1/integrations/${id}/inbound-key`)).data.inboundKey;
+            await client.put(`/api/v1/integrations/${id}/grants`, {grants: [{path: listRoot}]});
+            expect((await externalList(listRoot, {key})).status).toBe(200);
+
+            await client.patch(`/api/v1/integrations/${id}`, {status: 'disabled'});
+            expect((await externalList(listRoot, {key})).status).toBe(403);
+            await client.delete(`/api/v1/integrations/${id}`);
+        });
+
+        test('unverified integrations with a baseUrl still cannot list', async () => {
+            const created = await client.post('/api/v1/integrations', {name: 'Unverified', baseUrl: RECEIVER_URL, scope: 'user'});
+            const id = created.data.integration.id;
+            const key = (await client.post(`/api/v1/integrations/${id}/inbound-key`)).data.inboundKey;
+            await client.put(`/api/v1/integrations/${id}/grants`, {grants: [{path: listRoot}]});
+            expect((await externalList(listRoot, {key})).status).toBe(403);
+            await client.delete(`/api/v1/integrations/${id}`);
+        });
+
+        afterAll(async () => {
+            await testStartup.loginAsUser('creator');
+            if (inboundOnly) await client.delete(`/api/v1/integrations/${inboundOnly.id}`);
         });
     });
 
