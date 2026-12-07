@@ -1921,6 +1921,23 @@ describe('File Routes - HTTP API', () => {
                 expect(Array.isArray(recentActivity.topUsers)).toBe(true);
             });
 
+            test('gives uploads for each of the last 30 days, today last, and sizes in ordered buckets', async () => {
+                const response = await client.get('/api/v1/files/stats');
+                const {uploadsPerDay, sizeHistogram, myStorage, filesByType} = response.data;
+                expect(uploadsPerDay).toHaveLength(30);
+                expect(uploadsPerDay.at(-1).day).toBe(new Date().toISOString().slice(0, 10));
+                for (const day of uploadsPerDay) expect(day).toEqual({day: expect.stringMatching(/^\d{4}-\d{2}-\d{2}$/), files: expect.any(Number), bytes: expect.any(Number)});
+                expect(uploadsPerDay.map((day) => day.day)).toEqual([...uploadsPerDay.map((day) => day.day)].sort());
+                expect(uploadsPerDay.reduce((sum, day) => sum + day.files, 0)).toBeLessThanOrEqual(filesByType.totalRegularFiles);
+
+                expect(sizeHistogram.map((bucket) => bucket.min)).toEqual([0, 1024, 10240, 102400, 1048576, 10485760, 104857600]);
+                expect(sizeHistogram.map((bucket) => bucket.max)).toEqual([1024, 10240, 102400, 1048576, 10485760, 104857600, null]);
+                for (const bucket of sizeHistogram) expect(bucket.count).toEqual(expect.any(Number));
+                expect(sizeHistogram.reduce((sum, bucket) => sum + bucket.count, 0)).toBe(filesByType.totalRegularFiles);
+
+                expect(myStorage.map((entry) => entry.kind)).toEqual(['Images', 'Video', 'Audio', 'Documents', 'Text and code', 'Archives', 'Other']);
+            });
+
             test('admin/stats endpoint returns same data as main stats endpoint', async () => {
                 const [mainResponse, adminResponse] = await Promise.all([
                     client.get('/api/v1/files/stats'),
@@ -1940,6 +1957,16 @@ describe('File Routes - HTTP API', () => {
         describe('User (non-admin) statistics validation', () => {
             beforeEach(async () => {
                 await testStartup.loginAsUser('user');
+            });
+
+            test('gives own storage by kind, every kind present in a fixed order', async () => {
+                const response = await client.get('/api/v1/files/stats');
+                const {myStorage, filesByType} = response.data;
+                expect(myStorage.map((entry) => entry.kind)).toEqual(['Images', 'Video', 'Audio', 'Documents', 'Text and code', 'Archives', 'Other']);
+                for (const entry of myStorage) expect(entry).toEqual({kind: expect.any(String), files: expect.any(Number), bytes: expect.any(Number)});
+                expect(myStorage.reduce((sum, entry) => sum + entry.files, 0)).toBe(filesByType.totalRegularFiles);
+                expect(response.data).not.toHaveProperty('uploadsPerDay');
+                expect(response.data).not.toHaveProperty('sizeHistogram');
             });
 
             test('returns scoped statistics for non-admin users', async () => {
